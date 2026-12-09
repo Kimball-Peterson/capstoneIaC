@@ -1,0 +1,317 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Capstone - Example Social Research Org. Creates the RDS MySQL "countries"
+  database, its Secrets Manager secret, security groups, an internet-facing
+  ALB across 2+ AZs, a launch template (based on Example-LT) and an Auto
+  Scaling group with target tracking in the private subnets. The VPC, subnets,
+  DB subnet group and IAM role come from the lab and are passed in as
+  parameters.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: "Existing lab network" }
+        Parameters: [VpcId, PublicSubnetIds, AppSubnetIds, DbSubnetGroupName]
+      - Label: { default: "Web tier" }
+        Parameters: [AmiId, InstanceType, InstanceProfileName]
+      - Label: { default: "Auto Scaling" }
+        Parameters: [AsgMinSize, AsgDesiredCapacity, AsgMaxSize, TargetCpuPercent]
+      - Label: { default: "Database" }
+        Parameters: [DbUsername, DbName, DbInstanceClass, DbEngineVersion, DbAllocatedStorage, DbMultiAz]
+
+Parameters:
+  # ---------- Existing lab resources ----------
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: The lab's pre-provisioned VPC.
+  PublicSubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: Public subnet 1 and Public subnet 2 (AZ 1 and AZ 2) for the load balancer.
+  AppSubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: >-
+      Private subnet 1 and Private subnet 2 for the web servers. Their outbound
+      traffic (Secrets Manager, SSM, updates) goes through the lab's single NAT
+      gateway in Public subnet 1. What I'd do: one NAT per AZ so losing AZ 1
+      doesn't cut AZ 2 off; the lab provides one NAT to limit cost.
+  DbSubnetGroupName:
+    Type: String
+    Description: Name of the lab's existing DB subnet group (DB subnet 1 and DB subnet 2).
+
+  # ---------- Web tier ----------
+  AmiId:
+    Type: AWS::EC2::Image::Id
+    Description: >-
+      AMI ID used by Example-LT (copy it from EC2 > Launch templates >
+      Example-LT > Details).
+  InstanceType:
+    Type: String
+    Default: t2.micro
+    AllowedValues: [t2.micro]
+  # Admin access is through AWS Systems Manager Session Manager: no SSH port,
+  # no key pair, no bastion. The assignment says to use the lab's provided IAM
+  # role, so the template does not create one.
+  # LAB LIMITATION / what I'd do: give the instance role
+  # AmazonSSMManagedInstanceCore plus what get-parameters.php calls:
+  # rds:DescribeDBInstances, secretsmanager:ListSecrets and GetSecretValue on
+  # the rds! secret only. If the lab role lacks SSM permissions, the instances
+  # won't appear in Fleet Manager and Session Manager won't connect.
+  InstanceProfileName:
+    Type: String
+    Default: Inventory-App-Role
+    Description: Instance profile of the lab's provided IAM role.
+
+  # ---------- Auto Scaling ----------
+  AsgMinSize:
+    Type: Number
+    Default: 2
+  AsgDesiredCapacity:
+    Type: Number
+    Default: 2
+  AsgMaxSize:
+    Type: Number
+    Default: 4
+  TargetCpuPercent:
+    Type: Number
+    Default: 50
+    Description: Average CPU % the target tracking policy holds the group at.
+
+  # ---------- Database ----------
+  DbUsername:
+    Type: String
+    Default: admin
+    AllowedPattern: '^[a-zA-Z][a-zA-Z0-9_]{0,15}$'
+  DbName:
+    Type: String
+    Default: countries
+    AllowedValues: [countries]
+    Description: Fixed - the provided PHP code hard-codes the database name "countries".
+  DbInstanceClass:
+    Type: String
+    Default: db.t3.micro
+    AllowedValues: [db.t3.micro, db.t4g.micro]
+  DbEngineVersion:
+    Type: String
+    Default: "8.0"
+    Description: MySQL major version; RDS picks the current default minor version.
+  DbAllocatedStorage:
+    Type: Number
+    Default: 20
+  DbMultiAz:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: Single-AZ is allowed by the assignment and halves RDS cost.
+
+Resources:
+  # =====================================================================
+  # Security groups: Internet -> ALB:80 -> Web:80 -> DB:3306
+  # =====================================================================
+  AlbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: ALB - HTTP from anywhere
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+          Description: Public HTTP
+      Tags:
+        - { Key: Name, Value: capstone-alb-sg }
+
+  WebSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Web servers - HTTP from ALB only (admin access via Session Manager)
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          SourceSecurityGroupId: !Ref AlbSecurityGroup
+          Description: HTTP from ALB
+      Tags:
+        - { Key: Name, Value: capstone-web-sg }
+
+  DbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: RDS - MySQL from web servers only
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 3306
+          ToPort: 3306
+          SourceSecurityGroupId: !Ref WebSecurityGroup
+          Description: MySQL from web tier
+      Tags:
+        - { Key: Name, Value: capstone-db-sg }
+
+  # =====================================================================
+  # RDS MySQL
+  # =====================================================================
+  Database:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Delete          # lab: no final snapshot, keeps teardown cheap
+    UpdateReplacePolicy: Delete
+    Properties:
+      DBInstanceIdentifier: capstone-countries-db
+      Engine: mysql
+      EngineVersion: !Ref DbEngineVersion
+      DBInstanceClass: !Ref DbInstanceClass
+      AllocatedStorage: !Ref DbAllocatedStorage
+      StorageType: gp2
+      DBName: !Ref DbName
+      MasterUsername: !Ref DbUsername
+      # Secrets Manager: RDS generates the password and stores it in a managed
+      # secret named "rds!db-<id>" with the keys "username" and "password".
+      # This is what the provided get-parameters.php expects: it reads the
+      # first secret in the account (meant to be the "rds!" one), the first
+      # RDS instance's endpoint, and hard-codes the database "countries".
+      # So the account must hold only this one RDS instance and one secret.
+      ManageMasterUserPassword: true
+      DBSubnetGroupName: !Ref DbSubnetGroupName
+      VPCSecurityGroups: [!Ref DbSecurityGroup]
+      PubliclyAccessible: false
+      MultiAZ: !Ref DbMultiAz
+      StorageEncrypted: true
+      BackupRetentionPeriod: 1
+      DeleteAutomatedBackups: true
+      DeletionProtection: false
+      EnablePerformanceInsights: false
+      MonitoringInterval: 0
+      Tags:
+        - { Key: Name, Value: capstone-countries-db }
+
+  # =====================================================================
+  # Application Load Balancer (public subnets, 2 AZs)
+  # =====================================================================
+  LoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: capstone-alb
+      Type: application
+      Scheme: internet-facing
+      Subnets: !Ref PublicSubnetIds
+      SecurityGroups: [!Ref AlbSecurityGroup]
+      Tags:
+        - { Key: Name, Value: capstone-alb }
+
+  WebTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: capstone-web-tg
+      VpcId: !Ref VpcId
+      Protocol: HTTP
+      Port: 80
+      TargetType: instance
+      HealthCheckPath: /
+      HealthCheckIntervalSeconds: 15
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      Matcher: { HttpCode: "200-399" }
+      TargetGroupAttributes:
+        - Key: deregistration_delay.timeout_seconds
+          Value: "30"
+
+  HttpListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Port: 80
+      Protocol: HTTP
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref WebTargetGroup
+
+  # =====================================================================
+  # Launch template (configuration copied from Example-LT)
+  # =====================================================================
+  WebLaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateName: capstone-web-lt
+      LaunchTemplateData:
+        ImageId: !Ref AmiId
+        InstanceType: !Ref InstanceType
+        IamInstanceProfile:
+          Name: !Ref InstanceProfileName
+        SecurityGroupIds: [!Ref WebSecurityGroup]
+        # IMDSv2 only; get-parameters.php already uses a token to read the AZ.
+        MetadataOptions:
+          HttpTokens: required
+          HttpEndpoint: enabled
+        # User data copied from the lab's Project-LT (installs PHP, the MySQL
+        # client, the AWS SDK and the app). Added: download the SQL dump to
+        # /home/ec2-user for the one-time manual import.
+        UserData:
+          Fn::Base64: |
+            #!/bin/bash -ex
+            dnf -y update
+            dnf -y install php8.2
+            dnf -y install mariadb105-server
+            dnf install -y php-mysqli
+            cd /var/www/html/
+            wget https://docs.aws.amazon.com/aws-sdk-php/v3/download/aws.zip
+            unzip aws -d /var/www/html
+            wget https://aws-tc-largeobjects.s3.us-west-2.amazonaws.com/CUR-TF-200-ACACAD-3-113230/22-lab-Capstone-project/s3/Example.zip
+            unzip Example.zip
+            chkconfig httpd on
+            service httpd start
+            chown -R ec2-user:ec2-user /var/www/html
+            cd /home/ec2-user
+            wget https://aws-tc-largeobjects.s3.us-west-2.amazonaws.com/CUR-TF-200-ACACAD-2/21-course-project/s3/Countrydatadump.sql || true
+            chown ec2-user:ec2-user Countrydatadump.sql || true
+        TagSpecifications:
+          - ResourceType: instance
+            Tags:
+              - { Key: Name, Value: capstone-web }
+
+  # =====================================================================
+  # Auto Scaling group (private app subnets) + target tracking
+  # =====================================================================
+  WebAutoScalingGroup:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    DependsOn: [HttpListener, Database]
+    Properties:
+      AutoScalingGroupName: capstone-web-asg
+      VPCZoneIdentifier: !Ref AppSubnetIds
+      LaunchTemplate:
+        LaunchTemplateId: !Ref WebLaunchTemplate
+        Version: !GetAtt WebLaunchTemplate.LatestVersionNumber
+      MinSize: !Ref AsgMinSize
+      DesiredCapacity: !Ref AsgDesiredCapacity
+      MaxSize: !Ref AsgMaxSize
+      TargetGroupARNs: [!Ref WebTargetGroup]
+      HealthCheckType: ELB
+      HealthCheckGracePeriod: 300
+      Tags:
+        - { Key: Name, Value: capstone-web, PropagateAtLaunch: true }
+
+  CpuTargetTracking:
+    Type: AWS::AutoScaling::ScalingPolicy
+    Properties:
+      AutoScalingGroupName: !Ref WebAutoScalingGroup
+      PolicyType: TargetTrackingScaling
+      EstimatedInstanceWarmup: 120
+      TargetTrackingConfiguration:
+        PredefinedMetricSpecification:
+          PredefinedMetricType: ASGAverageCPUUtilization
+        TargetValue: !Ref TargetCpuPercent
+
+Outputs:
+  WebsiteUrl:
+    Description: Open this to test the app (query page is linked from it).
+    Value: !Sub "http://${LoadBalancer.DNSName}"
+  DbEndpoint:
+    Description: RDS endpoint, used for the manual SQL import.
+    Value: !GetAtt Database.Endpoint.Address
+  DbSecretArn:
+    Description: RDS-managed secret (rds!db-...) holding the DB username and password.
+    Value: !GetAtt Database.MasterUserSecret.SecretArn
+  WebSecurityGroupId:
+    Value: !Ref WebSecurityGroup
+  AutoScalingGroupName:
+    Value: !Ref WebAutoScalingGroup
